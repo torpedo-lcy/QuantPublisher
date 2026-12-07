@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,11 +19,13 @@ from types import SimpleNamespace
 import pytest
 
 from config.settings import Settings
+from quantpublisher.automation import daily_update
 from quantpublisher.automation.daily_update import (
     DailyUpdateError,
     DailyUpdateResult,
     run_daily_update,
 )
+from quantpublisher.crawler.external_mac import ExternalConnectionError
 from quantpublisher.database.core import Database
 from quantpublisher.database.company_profile_repository import CompanyProfileRepository
 from quantpublisher.database.financial_repository import FinancialRepository
@@ -35,6 +38,7 @@ from quantpublisher.database.models import (
 )
 from quantpublisher.database.price_repository import PriceRepository
 from quantpublisher.database.security_repository import SecurityRepository
+from tests.test_financial_import import _FakeSource, _make_quant_db, _metric, _statement
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -320,3 +324,91 @@ def test_run_daily_update_uses_settings_db_path_by_default(
     run_daily_update(content_dir=content_dir, settings=settings)
 
     assert settings.db_path.exists()
+
+
+class _UnreachableSource:
+    """외부 Mac이 꺼져 있는 상황을 흉내 내는 데이터 소스."""
+
+    def fetch_quant_db(self, dest_dir: Path) -> Path:
+        raise ExternalConnectionError("SSH 접속 실패: 외부 Mac이 응답하지 않습니다")
+
+
+def test_run_daily_update_imports_market_data_before_generating_reports(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _patch_fdr_success(monkeypatch, _load_fixture("krx_listing_sample.json"))
+    quant_db = _make_quant_db(
+        tmp_path / "quant_src.db", [_statement("005930", 2025)], [_metric("005930", per=12.5)]
+    )
+    content_dir = tmp_path / "content" / "stocks"
+
+    result = run_daily_update(
+        content_dir=content_dir, settings=settings, market_data_source=_FakeSource(quant_db)
+    )
+
+    assert result.market_data_error is None
+    with Database(settings.db_path).connect() as connection:
+        assert len(PriceRepository(connection).list_by_code("005930")) == 1
+        assert len(FinancialRepository(connection).list_statements("005930")) == 1
+    # 같은 실행에서 가져온 PER이 바로 리포트에 반영된다 (가져오기 -> 리포트 순서).
+    assert "| PER | 12.50 |" in (content_dir / "005930.md").read_text(encoding="utf-8")
+
+
+def test_run_daily_update_continues_with_previous_data_when_market_data_import_fails(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    _patch_fdr_success(monkeypatch, _load_fixture("krx_listing_sample.json"))
+    content_dir = tmp_path / "content" / "stocks"
+
+    with caplog.at_level(logging.ERROR):
+        result = run_daily_update(
+            content_dir=content_dir, settings=settings, market_data_source=_UnreachableSource()
+        )
+
+    # 가져오기는 실패했지만 파이프라인은 끝까지 가서 리포트를 만든다.
+    assert result.market_data_error is not None
+    assert "외부 Mac이 응답하지 않습니다" in result.market_data_error
+    assert result.reports_generated == result.securities_collected > 0
+    assert "daily_update_step_failed step=import_market_data" in caplog.text
+
+
+def test_run_daily_update_skips_market_data_import_without_external_settings(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    _patch_fdr_success(monkeypatch, _load_fixture("krx_listing_sample.json"))
+    assert settings.external_mac is None
+
+    with caplog.at_level(logging.WARNING):
+        result = run_daily_update(content_dir=tmp_path / "content" / "stocks", settings=settings)
+
+    assert result.market_data_error is None
+    assert "daily_update_step_skipped step=import_market_data" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("market_data_error", "expected_exit_code"), [(None, 0), ("SSH 접속 실패", 2)]
+)
+def test_main_exits_with_2_only_when_market_data_import_failed(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    market_data_error: str | None,
+    expected_exit_code: int,
+):
+    result = DailyUpdateResult(
+        securities_collected=1,
+        reports_generated=1,
+        elapsed_seconds=0.0,
+        market_data_error=market_data_error,
+    )
+    monkeypatch.setattr(daily_update, "get_settings", lambda: settings)
+    monkeypatch.setattr(daily_update, "_configure_logging", lambda settings: None)
+    monkeypatch.setattr(daily_update, "run_daily_update", lambda settings: result)
+    monkeypatch.setattr(daily_update, "update_index_charts", lambda: None)
+
+    assert daily_update.main() == expected_exit_code

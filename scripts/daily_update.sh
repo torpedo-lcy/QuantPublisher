@@ -36,8 +36,16 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 # ── 1) 데이터 수집 + 리포트 생성 (Python) ──────────────────────────────
-echo "[daily_update] 파이프라인 실행 (crawler -> database -> report)"
-if ! uv run python -m quantpublisher.automation.daily_update; then
+# 종료 코드: 0 성공 / 1 실패 / 2 가격·재무 가져오기만 실패(이전 값으로 리포트는 생성됨).
+# 2는 게시를 계속하되, 오래된 가격이 올라갔다는 경고를 남기고 마지막에 2로 종료한다.
+echo "[daily_update] 파이프라인 실행 (crawler -> market data -> database -> report)"
+uv run python -m quantpublisher.automation.daily_update
+PIPELINE_STATUS=$?
+FINAL_STATUS=0
+if [ "${PIPELINE_STATUS}" -eq 2 ]; then
+    echo "[daily_update] 경고: 가격/재무 가져오기에 실패해 이전 데이터로 게시합니다. logs/daily_update.log의 daily_update_step_failed를 확인하세요." >&2
+    FINAL_STATUS=2
+elif [ "${PIPELINE_STATUS}" -ne 0 ]; then
     echo "[daily_update] 파이프라인 실패. git 작업을 건너뜁니다." >&2
     exit 1
 fi
@@ -45,7 +53,7 @@ fi
 # ── 2) website content / 차트 데이터 변경 사항 commit/push ──────────────
 if ! command -v git >/dev/null 2>&1; then
     echo "[daily_update] git 명령을 찾을 수 없습니다. commit/push를 건너뜁니다." >&2
-    exit 0
+    exit "${FINAL_STATUS}"
 fi
 
 # 종목 페이지(content)와 가격 차트 JSON(static/charts)이 배포 대상이다.
@@ -54,7 +62,7 @@ PUBLISH_PATHS=(website/content website/static/charts)
 if [ -z "$(git status --porcelain -- "${PUBLISH_PATHS[@]}")" ]; then
     echo "[daily_update] ${PUBLISH_PATHS[*]}에 변경 사항이 없어 commit을 건너뜁니다."
     echo "[daily_update] 완료: $(date '+%Y-%m-%d %H:%M:%S')"
-    exit 0
+    exit "${FINAL_STATUS}"
 fi
 
 if ! git add -- "${PUBLISH_PATHS[@]}"; then
@@ -73,3 +81,4 @@ if ! git push; then
 fi
 
 echo "[daily_update] 완료: $(date '+%Y-%m-%d %H:%M:%S')"
+exit "${FINAL_STATUS}"

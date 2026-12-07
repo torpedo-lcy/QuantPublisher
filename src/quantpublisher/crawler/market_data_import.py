@@ -64,6 +64,16 @@ class MarketDataImportError(Exception):
     """가져오기를 시작할 수 없거나 계속할 수 없는 오류."""
 
 
+# import_market_data가 던질 수 있는 예외 (호출자가 한꺼번에 잡을 수 있게 묶는다).
+MARKET_DATA_ERRORS = (
+    ExternalSourceError,
+    PriceDataReadError,
+    StockTableReadError,
+    FinancialDataReadError,
+    MarketDataImportError,
+)
+
+
 @dataclass(frozen=True, slots=True)
 class PriceImportResult:
     """가격 가져오기 결과.
@@ -238,47 +248,47 @@ def _configure_logging(settings: Settings) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI 진입점. 종료 코드: 0 성공 / 1 중단."""
-    parser = argparse.ArgumentParser(description="외부 quant.db에서 가격/재무 데이터를 가져온다.")
-    parser.add_argument(
-        "--full-prices",
-        action="store_true",
-        help="가격을 증분이 아니라 원천 전체 기간으로 다시 가져와 덮어쓴다.",
-    )
-    args = parser.parse_args(argv)
-    settings = get_settings()
-    _configure_logging(settings)
-    if settings.external_mac is None:
-        logger.error(
-            "market_data_import_aborted reason=QP_EXTERNAL_HOST 등 외부 Mac 설정이 없습니다 "
-            "(docs/MARKET_DATA_IMPORT.md 참고)"
-        )
-        return 1
+def import_market_data(
+    settings: Settings,
+    source: ExternalDataSource | None = None,
+    full_refresh_prices: bool = False,
+) -> MarketDataImportResult:
+    """설정의 외부 Mac에서 quant.db를 가져와 가격/corp_code/재무를 반영한다.
+
+    CLI(main)와 daily_update가 함께 쓴다. 외부 접속 실패 등은 MARKET_DATA_ERRORS에
+    속한 예외로 전달한다 (조용히 넘기지 않는다).
+
+    Args:
+        settings: 외부 Mac 접속 설정(external_mac), DB/데이터 경로를 담은 설정.
+        source: 외부 데이터 소스. None이면 settings.external_mac으로 ExternalMacClient를 만든다.
+        full_refresh_prices: 가격을 증분이 아니라 원천 전체 기간으로 다시 가져온다.
+
+    Raises:
+        MarketDataImportError: source가 없는데 외부 Mac 설정도 없는 경우 등.
+    """
+    if source is None:
+        if settings.external_mac is None:
+            raise MarketDataImportError(
+                "QP_EXTERNAL_HOST 등 외부 Mac 설정이 없습니다 (docs/MARKET_DATA_IMPORT.md 참고)"
+            )
+        source = ExternalMacClient(settings.external_mac)
 
     init_db(settings.db_path)  # prices_daily/financial_* 테이블과 securities.corp_code 컬럼 보장
-    source = ExternalMacClient(settings.external_mac)
     staging_dir = settings.data_dir / _STAGING_RELATIVE_DIR
-    try:
-        with Database(settings.db_path).connect() as connection:
-            result = collect_market_data(
-                connection, source, staging_dir, full_refresh_prices=args.full_prices
-            )
-    except (
-        ExternalSourceError,
-        PriceDataReadError,
-        StockTableReadError,
-        FinancialDataReadError,
-        MarketDataImportError,
-    ) as exc:
-        logger.error("market_data_import_aborted reason=%s", exc)
-        return 1
+    with Database(settings.db_path).connect() as connection:
+        return collect_market_data(
+            connection, source, staging_dir, full_refresh_prices=full_refresh_prices
+        )
 
+
+def log_import_summary(result: MarketDataImportResult) -> None:
+    """가져오기 결과 요약을 로그에 남긴다."""
     logger.info(
-        "market_data_import_summary stocks_requested=%d full_refresh=%s rows_saved=%d "
-        "corp_codes_updated=%d elapsed_seconds=%.2f",
+        "market_data_import_summary stocks_requested=%d full_refresh=%s readjusted=%d "
+        "rows_saved=%d corp_codes_updated=%d elapsed_seconds=%.2f",
         result.prices.stocks_requested,
         result.prices.full_refresh,
+        result.prices.stocks_readjusted,
         result.prices.rows_saved,
         result.corp_codes.updated,
         result.elapsed_seconds,
@@ -293,6 +303,25 @@ def main(argv: list[str] | None = None) -> int:
             result.financial.metrics_saved,
             result.financial.per_pbr_nullified,
         )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 진입점. 종료 코드: 0 성공 / 1 중단."""
+    parser = argparse.ArgumentParser(description="외부 quant.db에서 가격/재무 데이터를 가져온다.")
+    parser.add_argument(
+        "--full-prices",
+        action="store_true",
+        help="가격을 증분이 아니라 원천 전체 기간으로 다시 가져와 덮어쓴다.",
+    )
+    args = parser.parse_args(argv)
+    settings = get_settings()
+    _configure_logging(settings)
+    try:
+        result = import_market_data(settings, full_refresh_prices=args.full_prices)
+    except MARKET_DATA_ERRORS as exc:
+        logger.error("market_data_import_aborted reason=%s", exc)
+        return 1
+    log_import_summary(result)
     return 0
 
 

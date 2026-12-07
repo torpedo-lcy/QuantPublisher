@@ -6,7 +6,7 @@ Mac mini에서 daily_update 파이프라인을 수동/자동으로 실행하는 
 
 | 파일 | 역할 |
 |---|---|
-| `src/quantpublisher/automation/daily_update.py` | crawler → database → report 파이프라인 진입점 (Python) |
+| `src/quantpublisher/automation/daily_update.py` | crawler → market data → database → report 파이프라인 진입점 (Python) |
 | `scripts/daily_update.sh` | Python 파이프라인 실행 + website content git commit/push (zsh) |
 | `scripts/com.quantpublisher.dailyupdate.plist` | launchd 설정 예시 |
 
@@ -15,19 +15,26 @@ Mac mini에서 daily_update 파이프라인을 수동/자동으로 실행하는 
 ```text
 1. init_db              DB 스키마 초기화 (idempotent)
 2. collect_krx_listing   KRX 종목 목록 수집 → securities 테이블 upsert
-3. 리포트 생성            활성 종목별 Markdown → website/content/stocks/*.md
+3. import_market_data    외부 Mac의 quant.db에서 가격/corp_code/재무 가져오기
+                         → prices_daily, financial_statements, financial_metrics upsert
+                         (docs/MARKET_DATA_IMPORT.md, 약 5분: quant.db 약 800MB를 매번 복사)
+4. 리포트 생성            활성 종목별 Markdown → website/content/stocks/*.md
                          차트 JSON → website/static/charts/prices/*.json, financials/*.json
 ```
 
 3단계에서 종목마다 `financial_statements`(최신 연간)와 `financial_metrics`(최신 월)를
 읽어 ROE·ROA·마진·부채비율·매출성장률·PER·PBR·EPS·BPS를 계산하고, 지표 옆에 기준
-연도/월과 연결/별도 구분을 표시한다 (Task 015). 이 데이터는 `daily_update`가 수집하지
-않으며, 별도로 실행한 `market_data_import`(docs/MARKET_DATA_IMPORT.md)가 저장해 둔 값을
-읽기만 한다. 데이터가 없는 종목이나 지표는 `N/A`로 표시되고 파이프라인은 정상 종료한다.
+연도/월과 연결/별도 구분을 표시한다 (Task 015). 이 데이터는 3단계(`import_market_data`)가 같은
+실행에서 먼저 가져온다. 데이터가 없는 종목이나 지표는 `N/A`로 표시되고 파이프라인은 정상 종료한다.
 배당수익률은 데이터가 없어 항상 `N/A`다. 매출성장률은 전년도 연간 데이터가 없거나
 두 연도의 연결/별도 기준이 다르면 `N/A`다 (추정하지 않음).
 
-이전 단계가 실패하면 다음 단계는 실행되지 않는다 (ARCHITECTURE.md 12절).
+1~2단계가 실패하면 다음 단계는 실행되지 않는다 (ARCHITECTURE.md 12절).
+
+**3단계(가격/재무 가져오기)는 실패해도 중단하지 않는다.** 외부 Mac이 꺼져 있는 등으로 가져오기가
+실패하면 `daily_update_step_failed step=import_market_data` ERROR를 남기고, 이미 저장된 이전
+가격/재무로 리포트를 만들어 게시한다 (가격이 오래된 채로 올라가는 것을 로그와 종료 코드로 알린다).
+외부 Mac 설정(`QP_EXTERNAL_*`)이 없으면 `daily_update_step_skipped` WARNING만 남기고 건너뛴다.
 
 ## 2. 수동 실행
 
@@ -40,6 +47,8 @@ uv run python -m quantpublisher.automation.daily_update
 
 - 종료 코드 0: 성공
 - 종료 코드 1: 실패 (원인은 `logs/daily_update.log`와 콘솔 출력을 확인)
+- 종료 코드 2: 리포트는 만들었지만 가격/재무 가져오기가 실패해 이전 값을 썼다
+  (`logs/daily_update.log`에서 `daily_update_step_failed step=import_market_data` 확인)
 
 ### 2-2. git commit/push까지 포함한 전체 실행
 
@@ -49,7 +58,9 @@ cd /Users/home_lcy2/project/QuantPublisher
 ```
 
 `website/content`와 `website/static/charts`에 변경 사항이 있을 때만 commit/push한다. 변경 사항이
-없으면 commit 없이 정상 종료(exit 0)한다.
+없으면 commit 없이 정상 종료(exit 0)한다. 파이프라인이 종료 코드 2였다면(가격/재무 가져오기 실패)
+경고를 출력하고, 게시는 그대로 진행한 뒤 마지막에 종료 코드 2로 끝난다. 종료 코드 1이면 git 작업 없이
+중단한다.
 
 ## 3. launchd 자동 실행 설치
 

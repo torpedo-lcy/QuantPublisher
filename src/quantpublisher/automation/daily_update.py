@@ -24,8 +24,14 @@ from pathlib import Path
 from typing import Iterable
 
 from config.settings import PROJECT_ROOT, Settings, get_settings
+from quantpublisher.crawler.external_mac import ExternalDataSource
 from quantpublisher.crawler.index_chart import update_index_charts
 from quantpublisher.crawler.krx_listing import KrxListingFetchError, collect_krx_listing
+from quantpublisher.crawler.market_data_import import (
+    MARKET_DATA_ERRORS,
+    import_market_data,
+    log_import_summary,
+)
 from quantpublisher.database.company_profile_repository import CompanyProfileRepository
 from quantpublisher.database.core import Database, init_db
 from quantpublisher.database.models import Security
@@ -61,11 +67,17 @@ class DailyUpdateError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class DailyUpdateResult:
-    """daily_update 실행 결과 요약."""
+    """daily_update 실행 결과 요약.
+
+    Attributes:
+        market_data_error: 가격/재무 가져오기가 실패했으면 그 원인. 성공했거나 외부 Mac
+            설정이 없어 건너뛴 경우 None. 실패해도 이전 가격으로 리포트는 생성된다.
+    """
 
     securities_collected: int
     reports_generated: int
     elapsed_seconds: float
+    market_data_error: str | None = None
 
 
 def run_daily_update(
@@ -73,23 +85,28 @@ def run_daily_update(
     content_dir: Path | None = None,
     settings: Settings | None = None,
     chart_dir: Path | None = None,
+    market_data_source: ExternalDataSource | None = None,
 ) -> DailyUpdateResult:
     """crawler -> database -> report 파이프라인을 순서대로 실행한다.
 
     단계:
         1. init_db            : DB 스키마 초기화 (idempotent)
         2. collect_krx_listing: KRX 종목 목록 수집 및 securities 테이블 upsert
-        3. 리포트 생성          : 등록된 활성 종목별로 financial_statements /
+        3. import_market_data : 외부 Mac의 quant.db에서 가격/corp_code/재무를 가져와
+                                prices_daily, financial_* 테이블에 upsert
+                                (Task 013/014, docs/MARKET_DATA_IMPORT.md)
+        4. 리포트 생성          : 등록된 활성 종목별로 financial_statements /
                                  financial_metrics를 조회해 지표를 계산하고
                                  Markdown 리포트 생성 (Task 015)
 
-    이전 단계가 실패하면 다음 단계를 실행하지 않고 DailyUpdateError를
+    1~2단계가 실패하면 다음 단계를 실행하지 않고 DailyUpdateError를
     발생시킨다 (ARCHITECTURE.md 12절: "crawler 실패 -> DB 업데이트 중단
     -> report 생성 중단 -> 오류 로그 기록").
 
-    재무/밸류에이션 데이터는 이 함수가 수집하지 않는다. 별도로 실행한
-    market_data_import(Task 013/014)가 저장해 둔 값을 읽기만 한다. 데이터가
-    없는 종목은 해당 지표가 N/A로 표시되며 파이프라인은 정상 종료한다.
+    3단계(가격/재무 가져오기)는 다르게 처리한다. 외부 Mac이 꺼져 있는 등으로 실패하면
+    ERROR를 남기고 이미 저장된 이전 값으로 리포트를 계속 만든다. 실패 원인은 결과의
+    market_data_error에 담기고, CLI는 종료 코드 2로 알린다. 외부 Mac 설정(QP_EXTERNAL_*)이
+    없으면 WARNING만 남기고 건너뛴다. 데이터가 없는 종목은 해당 지표가 N/A로 표시된다.
 
     Args:
         db_path: SQLite DB 경로. 지정하지 않으면 Settings.db_path 사용.
@@ -99,6 +116,8 @@ def run_daily_update(
         chart_dir: 차트 JSON을 생성할 루트 디렉터리. 아래에 prices/(가격), financials/(재무)를
             만든다. 지정하지 않으면 content_dir가 website/content/stocks일 때의
             website/static/charts (content_dir의 두 단계 위 + static/charts)를 쓴다.
+        market_data_source: 가격/재무를 가져올 외부 데이터 소스. None이면 settings.external_mac을
+            쓴다 (테스트에서 가짜 소스를 주입하는 용도).
 
     Returns:
         DailyUpdateResult: 수집/생성 건수와 소요 시간.
@@ -130,6 +149,7 @@ def run_daily_update(
 
     database = Database(resolved_db_path)
     securities_collected = _collect_securities(database)
+    market_data_error = _import_market_data(active_settings, market_data_source)
     reports_generated = _generate_reports(database, resolved_content_dir, resolved_chart_dir)
 
     elapsed_seconds = time.monotonic() - started_at
@@ -144,6 +164,7 @@ def run_daily_update(
         securities_collected=securities_collected,
         reports_generated=reports_generated,
         elapsed_seconds=elapsed_seconds,
+        market_data_error=market_data_error,
     )
 
 
@@ -171,6 +192,39 @@ def _collect_securities(database: Database) -> int:
 
     logger.info("daily_update_step_completed step=collect_krx_listing count=%d", count)
     return count
+
+
+def _import_market_data(
+    settings: Settings, source: ExternalDataSource | None
+) -> str | None:
+    """외부 Mac에서 가격/재무를 가져온다. 실패해도 예외 없이 원인 문자열을 반환한다.
+
+    Returns:
+        실패 원인. 성공했거나(외부 설정이 없어) 건너뛰었으면 None.
+    """
+    if source is None and settings.external_mac is None:
+        logger.warning(
+            "daily_update_step_skipped step=import_market_data "
+            "reason=QP_EXTERNAL_HOST 등 외부 Mac 설정이 없습니다. 가격/재무가 갱신되지 않습니다"
+        )
+        return None
+
+    logger.info("daily_update_step_started step=import_market_data")
+    try:
+        result = import_market_data(settings, source=source)
+    except MARKET_DATA_ERRORS as exc:
+        logger.error(
+            "daily_update_step_failed step=import_market_data reason=%s "
+            "action=이전 가격/재무로 리포트를 계속 생성합니다",
+            exc,
+        )
+        return str(exc)
+    log_import_summary(result)
+    logger.info(
+        "daily_update_step_completed step=import_market_data rows_saved=%d",
+        result.prices.rows_saved,
+    )
+    return None
 
 
 def _generate_reports(database: Database, content_dir: Path, chart_dir: Path) -> int:
@@ -290,7 +344,8 @@ def main() -> int:
     `uv run python -m quantpublisher.automation.daily_update`로 실행한다.
 
     Returns:
-        성공하면 0, 실패하면 1.
+        0: 성공. 1: 실패(리포트를 만들지 못함).
+        2: 리포트는 만들었지만 가격/재무 가져오기가 실패해 이전 값을 썼다.
     """
     settings = get_settings()
     _configure_logging(settings)
@@ -310,6 +365,12 @@ def main() -> int:
         result.reports_generated,
         result.elapsed_seconds,
     )
+    if result.market_data_error is not None:
+        logger.error(
+            "daily_update_market_data_stale reason=%s (이전 가격/재무로 생성됨)",
+            result.market_data_error,
+        )
+        return 2
     return 0
 
 

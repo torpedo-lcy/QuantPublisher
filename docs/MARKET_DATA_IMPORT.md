@@ -137,4 +137,11 @@ KRX가 신규 등록 종목(ETF/ETN, 스팩 등)에 부여하는 `0030R0` 같은
 ## 5. 이 Task에서 하지 않은 것
 
 `daily_update` 연결, 지표 계산(EPS/BPS 역산 포함), 리포트 반영은 Task 015에서 완료했다
-(docs/AUTOMATION.md 1절). 이 가져오기는 아직 launchd에 등록되어 있지 않다.
+(docs/AUTOMATION.md 1절).
+
+## 6. 자동 실행
+
+이 가져오기는 `daily_update`의 3단계로 매일 07:30(launchd)에 자동 실행된다 (docs/AUTOMATION.md).
+위 2절의 CLI는 수동 실행(`--full-prices` 포함)이 필요할 때 쓴다. 자동 실행에서 가져오기가 실패하면
+이전 가격/재무로 리포트를 계속 만들고 종료 코드 2로 알린다. 실행마다 `quant.db` 스냅샷을 새로 복사하므로
+약 5분이 걸린다.
