@@ -193,16 +193,22 @@ def _growth_basis(basis: MetricsBasis) -> str:
 
 
 def _valuation_basis(basis: MetricsBasis) -> str:
-    """밸류에이션 기준 표시 문자열 (예: "2026-09 월말"). 없으면 "N/A"."""
+    """밸류에이션 기준 표시 문자열 (예: "2026-09-30"). 없으면 "N/A".
+
+    기준 거래일이 있으면 그 날짜를, 없으면 기준 월만 보여준다. 값이 월말인지 최신
+    거래일인지는 원천에 따라 다르므로 "월말" 같은 표현은 쓰지 않는다.
+    """
+    if basis.valuation_date is not None:
+        return basis.valuation_date
     if basis.valuation_month is None:
         return "N/A"
-    return f"{basis.valuation_month} 월말"
+    return basis.valuation_month
 
 
 def _basis_cell(value: float | None, basis_label: str, note: str = "") -> str:
     """지표 표의 '기준' 칸. 값이 N/A면 기준도 "-"로 표시한다.
 
-    note가 있으면 기준 뒤에 덧붙인다 (예: "2026-09 월말, 종가/PER").
+    note가 있으면 기준 뒤에 덧붙인다 (예: "2026-09-30, 종가/PER").
     """
     if value is None or basis_label == "N/A":
         return "-"

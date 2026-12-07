@@ -121,6 +121,7 @@ def compute_stock_metrics(
         statement_year=latest.year if latest is not None else None,
         is_consolidated=latest.is_consolidated if latest is not None else None,
         valuation_month=latest_valuation.year_month if latest_valuation is not None else None,
+        valuation_date=latest_valuation.trade_date if latest_valuation is not None else None,
     )
     return metrics, basis
 

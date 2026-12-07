@@ -18,7 +18,9 @@ from quantpublisher.report import (
 )
 from quantpublisher.report.markdown import render_stock_report_markdown
 
-BASIS = MetricsBasis(statement_year=2025, is_consolidated=1, valuation_month="2026-07")
+BASIS = MetricsBasis(
+    statement_year=2025, is_consolidated=1, valuation_month="2026-07", valuation_date="2026-07-31"
+)
 
 
 def _group(key: str, size: int, value: float | None = 10.0) -> GroupComparison:
@@ -124,7 +126,7 @@ def test_markdown_renders_industry_and_market_table() -> None:
     assert "## 동종 업종·시장 비교" in markdown
     assert "- 업종: 반도체 업종, 종목 66개" in markdown
     assert "- 시장: KOSPI, 종목 943개" in markdown
-    assert "재무제표 2025년 연간, 연결, 밸류에이션 2026-07 월말" in markdown
+    assert "재무제표 2025년 연간, 연결, 밸류에이션 2026-07-31." in markdown
     assert "| 지표 | 값 | 업종 중앙값 | 업종 내 순위 | 시장 중앙값 | 시장 내 순위 |" in markdown
     assert "| PER | 10.00 | 5.00 | 3위 / 20개 | 5.00 | 7위 / 614개 |" in markdown
 

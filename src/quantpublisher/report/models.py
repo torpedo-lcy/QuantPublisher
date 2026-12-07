@@ -44,11 +44,15 @@ class MetricsBasis:
             기준 사업연도 (연간).
         is_consolidated: 1=연결, 0=별도, 모르면 None.
         valuation_month: 밸류에이션 지표(PER, PBR, EPS, BPS)의 기준 월 (YYYY-MM).
+            동종 비교에서 같은 기준 시점인지 판단하는 키로 쓴다.
+        valuation_date: 그 밸류에이션 값의 기준 거래일 (YYYY-MM-DD). 표시용이며,
+            원천에 거래일이 없으면 None이다.
     """
 
     statement_year: int | None = None
     is_consolidated: int | None = None
     valuation_month: str | None = None
+    valuation_date: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

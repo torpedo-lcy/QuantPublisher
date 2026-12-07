@@ -90,8 +90,9 @@ class FinancialMetric:
 
     Attributes:
         stock_code: 종목코드. securities.stock_code를 참조한다.
-        year_month: 기준 월 (YYYY-MM, 월말 기준).
-        trade_date: 그 달의 마지막 거래일 (YYYY-MM-DD). 없으면 None.
+        year_month: 기준 월 (YYYY-MM).
+        trade_date: 이 값의 기준 거래일 (YYYY-MM-DD). 지난 달 행은 그 달 마지막 실행 시점의
+            거래일이고, 이번 달 행은 실행할 때마다 최신 거래일로 갱신된다. 없으면 None.
         close_price: 종가.
         market_cap: 시가총액 (원).
         shares_out: 상장주식수.
